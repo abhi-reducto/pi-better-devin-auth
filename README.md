@@ -16,13 +16,13 @@ Pi loads the TypeScript directly; there is no build step.
 
 ## Use
 
-| Command                        | What it does                                                          |
-| ------------------------------ | --------------------------------------------------------------------- |
-| `/login devin`                 | Opens Windsurf sign-in; paste the token the page shows back into Pi.  |
-| `/model devin/claude-opus-5-5` | Pick a model. The thinking level selects the Cognition effort.        |
-| `/devin-status`                | Account tier and remaining lifetime of the current session JWT.       |
-| `/devin-refresh`               | Re-fetch the account's model catalog (limits, pricing, availability). |
-| `/logout devin`                | Forget the stored API key.                                            |
+| Command                        | What it does                                                                  |
+| ------------------------------ | ----------------------------------------------------------------------------- |
+| `/login devin`                 | Sign in: reuse the Devin CLI if present, else the standalone Devin PKCE flow. |
+| `/model devin/claude-opus-5-5` | Pick a model. The thinking level selects the Cognition effort.                |
+| `/devin-status`                | Account tier and remaining lifetime of the current session JWT.               |
+| `/devin-refresh`               | Re-fetch the account's model catalog (limits, pricing, availability).         |
+| `/logout devin`                | Forget the stored API key.                                                    |
 
 Models come in two forms. A base model such as `claude-opus-5-5` follows Pi's thinking level (`low` to
 `max`). A variant such as `claude-opus-5-5-high` is pinned to one effort.
@@ -30,7 +30,9 @@ Models come in two forms. A base model such as `claude-opus-5-5` follows Pi's th
 ## How it works
 
 ```
-/login   windsurf.com sign-in ─ token ─▶ register.windsurf.com RegisterUser ─ api_key ─▶ ~/.pi/agent/auth.json
+/login   Devin CLI credentials.toml (if present) ──────────────────────────────┐
+         else app.devin.ai/auth/cli/continue PKCE ─ code ─▶ api.devin.ai/auth/cli/token ─┤
+                                                              api_key ─▶ ~/.pi/agent/auth.json
 chat     Pi ─▶ streamDevin ─▶ server.codeium.com GetChatMessage (Connect-RPC stream) ─▶ Pi stream events
 ```
 
@@ -45,6 +47,10 @@ what lets Cognition's prompt cache hit across turns and restarts.
   using a subscription this way may be against Cognition's terms.
 - **The API key is long-lived** and stored by Pi in `~/.pi/agent/auth.json`. It is only ever sent to
   the Cognition API server and never appears in logs or in the payload passed to `onPayload` hooks.
+- **No Devin CLI required.** If the Devin CLI is installed and already signed in, its stored
+  `credentials.toml` key is reused. Otherwise sign-in uses the same PKCE flow the CLI uses
+  (`app.devin.ai/auth/cli/continue` → `api.devin.ai/auth/cli/token`), so the extension works on a
+  machine with no CLI at all. The legacy Windsurf manual-token page is kept only as a fallback.
 - **Personal accounts only.** Sign-in always uses the default region and API server; enterprise, EU
   and FedStart tenants are not supported.
 - **Thinking is not replayed.** Cognition's wire format has no field for prior reasoning, so thinking
