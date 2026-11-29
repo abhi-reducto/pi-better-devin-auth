@@ -29,13 +29,24 @@ interface ModelMeta {
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 }
 
+interface FastServiceTier {
+  id: 'fast';
+  name: string;
+  description: string;
+  models: Partial<Record<Effort, ModelMeta>>;
+}
+
+export interface DevinServiceTiers {
+  serviceTiers?: FastServiceTier[];
+}
+
 interface Family extends ModelMeta {
   /** Base model id registered in Pi. */
   id: string;
   label: string;
-  /** Cognition UIDs are `<uidPrefix>-<effort>` plus `-fast` for fast families. */
+  /** Cognition UIDs are the prefix, effort, and optional speed suffix. */
   uidPrefix: string;
-  fast: boolean;
+  speedSuffix?: '-fast' | '-priority' | '-lightning';
   efforts: readonly Effort[];
 }
 
@@ -44,7 +55,6 @@ const FAMILIES: readonly Family[] = [
     id: 'gemini-4-neon',
     label: 'Gemini 4 Neon',
     uidPrefix: 'gemini-4-neon',
-    fast: false,
     efforts: ['low', 'medium', 'high', 'xhigh'],
     contextWindow: 1_048_576,
     maxTokens: 65_536,
@@ -54,7 +64,6 @@ const FAMILIES: readonly Family[] = [
     id: 'claude-opus-5-5',
     label: 'Claude Opus 5.5',
     uidPrefix: 'claude-opus-5-5',
-    fast: false,
     efforts: EFFORTS,
     contextWindow: 1_000_000,
     maxTokens: 128_000,
@@ -64,7 +73,7 @@ const FAMILIES: readonly Family[] = [
     id: 'claude-opus-5-5-fast',
     label: 'Claude Opus 5.5 Fast',
     uidPrefix: 'claude-opus-5-5',
-    fast: true,
+    speedSuffix: '-fast',
     efforts: EFFORTS,
     contextWindow: 1_000_000,
     maxTokens: 128_000,
@@ -74,7 +83,6 @@ const FAMILIES: readonly Family[] = [
     id: 'claude-fable-5-2',
     label: 'Claude Fable 5.2',
     uidPrefix: 'claude-fable-5-2',
-    fast: false,
     efforts: EFFORTS,
     contextWindow: 1_000_000,
     maxTokens: 128_000,
@@ -84,11 +92,68 @@ const FAMILIES: readonly Family[] = [
     id: 'claude-fable-5-2-fast',
     label: 'Claude Fable 5.2 Fast',
     uidPrefix: 'claude-fable-5-2',
-    fast: true,
+    speedSuffix: '-fast',
     efforts: EFFORTS,
     contextWindow: 1_000_000,
     maxTokens: 128_000,
     cost: { input: 16, output: 80, cacheRead: 0.4, cacheWrite: 20 },
+  },
+  {
+    id: 'gpt-6-2-astra',
+    label: 'GPT-6.2 Astra',
+    uidPrefix: 'gpt-6-2-astra',
+    efforts: EFFORTS,
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+    cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 },
+  },
+  {
+    id: 'gpt-6-2-astra-priority',
+    label: 'GPT-6.2 Astra Fast',
+    uidPrefix: 'gpt-6-2-astra',
+    speedSuffix: '-priority',
+    efforts: EFFORTS,
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+    cost: { input: 16, output: 80, cacheRead: 0.8, cacheWrite: 0 },
+  },
+  {
+    id: 'gpt-6-2-sol',
+    label: 'GPT-6.2 Sol',
+    uidPrefix: 'gpt-6-2-sol',
+    efforts: EFFORTS,
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+    cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
+  },
+  {
+    id: 'gpt-6-2-sol-priority',
+    label: 'GPT-6.2 Sol Fast',
+    uidPrefix: 'gpt-6-2-sol',
+    speedSuffix: '-priority',
+    efforts: EFFORTS,
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+    cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
+  },
+  {
+    id: 'swe-2-1',
+    label: 'SWE-2.1',
+    uidPrefix: 'swe-2-1',
+    efforts: EFFORTS,
+    contextWindow: 262_144,
+    maxTokens: 65_536,
+    cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 },
+  },
+  {
+    id: 'swe-2-1-lightning',
+    label: 'SWE-2.1 Ultrafast',
+    uidPrefix: 'swe-2-1',
+    speedSuffix: '-lightning',
+    efforts: EFFORTS,
+    contextWindow: 262_144,
+    maxTokens: 65_536,
+    cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 0 },
   },
 ];
 
@@ -97,7 +162,7 @@ const IMAGE_LIMITS = {
 } as const;
 
 const variantUid = (family: Family, effort: Effort): string =>
-  `${family.uidPrefix}-${effort}${family.fast ? '-fast' : ''}`;
+  `${family.uidPrefix}-${effort}${family.speedSuffix ?? ''}`;
 
 /** Every known variant UID -> its family and pinned effort. */
 const VARIANTS = new Map<string, { family: Family; effort: Effort }>(
@@ -107,6 +172,9 @@ const VARIANTS = new Map<string, { family: Family; effort: Effort }>(
 );
 
 const FAMILY_BY_ID = new Map(FAMILIES.map((family) => [family.id, family]));
+const SPEED_FAMILY_BY_PREFIX = new Map(
+  FAMILIES.filter((family) => family.speedSuffix).map((family) => [family.uidPrefix, family]),
+);
 
 /**
  * The family a catalog UID belongs to, including variants this file does not
@@ -115,9 +183,11 @@ const FAMILY_BY_ID = new Map(FAMILIES.map((family) => [family.id, family]));
 function familyOf(uid: string): Family | undefined {
   const known = VARIANTS.get(uid)?.family ?? FAMILY_BY_ID.get(uid);
   if (known) return known;
-  const fast = uid.endsWith('-fast');
   return FAMILIES.find(
-    (f) => f.fast === fast && (uid.startsWith(`${f.uidPrefix}-`) || uid.startsWith(`${f.uidPrefix}_`)),
+    (family) =>
+      (family.uidPrefix.startsWith('claude-') || family.uidPrefix === 'gemini-4-neon') &&
+      (family.speedSuffix === '-fast') === uid.endsWith('-fast') &&
+      (uid.startsWith(`${family.uidPrefix}-`) || uid.startsWith(`${family.uidPrefix}_`)),
   );
 }
 
@@ -181,13 +251,15 @@ function makeModel(
   name: string,
   meta: ModelMeta,
   efforts: readonly Effort[] | undefined,
-): ProviderModelConfig {
+  serviceTiers?: FastServiceTier[],
+): ProviderModelConfig & DevinServiceTiers {
   return {
     type: 'chat',
     id,
     name,
     reasoning: true,
     ...(efforts ? { thinkingLevelMap: thinkingLevelMap(efforts) } : {}),
+    ...(serviceTiers ? { serviceTiers } : {}),
     input: ['text', 'image'],
     inputLimits: IMAGE_LIMITS,
     cost: meta.cost,
@@ -196,16 +268,61 @@ function makeModel(
   };
 }
 
+type EnabledVariant = (uid: string) => ModelCatalogEntry | undefined;
+
+function makeBaseModel(family: Family, enabled?: EnabledVariant): ProviderModelConfig {
+  const efforts = enabled
+    ? family.efforts.filter((effort) => enabled(variantUid(family, effort)))
+    : family.efforts;
+  const sample = efforts.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : efforts[0];
+  const meta = resolveMeta(family, enabled?.(variantUid(family, sample)));
+  const fast = family.speedSuffix ? undefined : SPEED_FAMILY_BY_PREFIX.get(family.uidPrefix);
+  const fastModels: FastServiceTier['models'] = {};
+  if (fast) {
+    for (const effort of efforts) {
+      const entry = enabled?.(variantUid(fast, effort));
+      if (!enabled || entry) fastModels[effort] = resolveMeta(fast, entry);
+    }
+  }
+  const serviceTiers: FastServiceTier[] | undefined = Object.keys(fastModels).length
+    ? [
+        {
+          id: 'fast',
+          name: fast?.speedSuffix === '-lightning' ? 'Ultrafast' : 'Fast',
+          description: 'Faster generation at a higher rate',
+          models: fastModels,
+        },
+      ]
+    : undefined;
+  return makeModel(family.id, family.label, meta, efforts, serviceTiers);
+}
+
+export function resolveFastDevinTarget(
+  model: { id: string } & DevinServiceTiers,
+  level: ModelThinkingLevel | undefined,
+  serviceTier: unknown,
+) {
+  if (serviceTier !== 'fast') return;
+  const tier = model.serviceTiers?.find(({ id }) => id === 'fast');
+  const fast = SPEED_FAMILY_BY_PREFIX.get(model.id);
+  if (!tier || !fast) return;
+  const effort = pickEffort(fast, level);
+  const meta = tier.models[effort];
+  if (!meta) throw new Error(`Fast is unavailable at ${effort} thinking for this Devin model`);
+  return { target: resolveDevinTarget(fast.id, level), meta };
+}
+
 const capitalize = (s: string): string => (s === 'xhigh' ? 'XHigh' : s[0].toUpperCase() + s.slice(1));
 
 function staticVariantLabel(family: Family, effort: Effort): string {
-  const base = family.label.replace(/ Fast$/, '');
-  return `${base} ${capitalize(effort)}${family.fast ? ' Fast' : ''}`;
+  const base = family.label.replace(/ (?:Fast|Ultrafast)$/, '');
+  const speed = family.label.slice(base.length);
+  return `${base} ${capitalize(effort)}${speed}`;
 }
 
 /** Models shown before sign-in or when the catalog cannot be fetched. */
 export const FALLBACK_MODELS: ProviderModelConfig[] = [
-  ...FAMILIES.map((family) => makeModel(family.id, family.label, family, family.efforts)),
+  ...FAMILIES.map((family) => makeBaseModel(family)),
   ...[...VARIANTS].map(([uid, { family, effort }]) =>
     makeModel(uid, staticVariantLabel(family, effort), family, [effort]),
   ),
@@ -223,11 +340,9 @@ export function buildLiveModels(catalog: ModelCatalog): ProviderModelConfig[] {
 
   const models: ProviderModelConfig[] = [];
   for (const family of FAMILIES) {
-    const efforts = family.efforts.filter((effort) => enabled(variantUid(family, effort)));
-    if (efforts.length === 0) continue;
-    const sample = efforts.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : efforts[0];
-    const meta = resolveMeta(family, enabled(variantUid(family, sample)));
-    models.push(makeModel(family.id, family.label, meta, efforts));
+    if (family.efforts.some((effort) => enabled(variantUid(family, effort)))) {
+      models.push(makeBaseModel(family, enabled));
+    }
   }
 
   for (const entry of catalog.byUid.values()) {

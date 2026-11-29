@@ -24,13 +24,13 @@ import {
 } from './cloud-direct/index.js';
 import { mapContextToChat } from './context-map.js';
 import { AssistantMessageBuilder } from './message-builder.js';
-import { resolveDevinTarget } from './models.js';
+import { resolveDevinTarget, resolveFastDevinTarget, type DevinServiceTiers } from './models.js';
 
 /** What `options.onPayload` sees and may replace: the request minus credentials and transport. */
 type DevinRequestPayload = Required<
   Pick<CloudChatRequest, 'modelUid' | 'messages' | 'cascadeId' | 'sessionId' | 'completionOpts'>
 > &
-  Pick<CloudChatRequest, 'tools'>;
+  Pick<CloudChatRequest, 'tools'> & { service_tier?: unknown };
 
 const DEFAULT_MAX_RETRIES = 2;
 const BASE_RETRY_DELAY_MS = 500;
@@ -111,13 +111,13 @@ function describeError(error: unknown): string {
 }
 
 export function streamDevin(
-  model: Model<Api>,
+  model: Model<Api> & DevinServiceTiers,
   context: Context,
   options: SimpleStreamOptions = {},
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const target = resolveDevinTarget(model.id, options.reasoning);
-  const builder = new AssistantMessageBuilder(stream, model, target);
+  let builder = new AssistantMessageBuilder(stream, model, target);
 
   const run = async (): Promise<void> => {
     const apiKey = options.apiKey;
@@ -138,6 +138,25 @@ export function streamDevin(
     const replaced = await options.onPayload?.(payload, model);
     if (replaced && typeof replaced === 'object') payload = replaced as DevinRequestPayload;
 
+    // T3 supplies the selected tier via Pi's before_provider_request hook.
+    const { service_tier, ...request } = payload;
+    const fast = resolveFastDevinTarget(model, options.reasoning, service_tier);
+    if (fast && request.modelUid === target.modelUid) {
+      request.modelUid = fast.target.modelUid;
+      request.completionOpts = {
+        ...request.completionOpts,
+        maxOutputTokens: Math.min(
+          request.completionOpts.maxOutputTokens ?? fast.meta.maxTokens,
+          fast.meta.maxTokens,
+        ),
+        maxInputTokens: Math.min(
+          request.completionOpts.maxInputTokens ?? fast.meta.contextWindow,
+          fast.meta.contextWindow,
+        ),
+      };
+      builder = new AssistantMessageBuilder(stream, { ...model, cost: fast.meta.cost }, fast.target);
+    }
+
     const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     const maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
 
@@ -145,7 +164,7 @@ export function streamDevin(
       let receivedOutput = false;
       try {
         const events = streamChatEvents({
-          ...payload,
+          ...request,
           apiKey,
           apiServerUrl: model.baseUrl,
           fetch: options.fetch,

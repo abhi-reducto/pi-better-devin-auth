@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model } from '@earendil-works/pi-ai';
 import { clearCachedCatalog, clearCachedUserJwt } from '../src/cloud-direct/index.js';
+import { buildLiveModels, FALLBACK_MODELS, type DevinServiceTiers } from '../src/models.js';
 import { streamDevin } from '../src/stream.js';
 import { collect, dataFrame, fakeCloud, msg, streamResponse, trailer, type FakeCloud } from './helpers.js';
 
@@ -20,9 +21,18 @@ const model = {
 
 const context = { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] } as Context;
 
-async function run(cloud: FakeCloud, options: Parameters<typeof streamDevin>[2] = {}) {
+async function run(
+  cloud: FakeCloud,
+  options: Parameters<typeof streamDevin>[2] = {},
+  selectedModel: Parameters<typeof streamDevin>[0] = model,
+) {
   const events: AssistantMessageEvent[] = await collect(
-    streamDevin(model, context, { apiKey: 'key', fetch: cloud.fetch, maxRetryDelayMs: 1, ...options }),
+    streamDevin(selectedModel, context, {
+      apiKey: 'key',
+      fetch: cloud.fetch,
+      maxRetryDelayMs: 1,
+      ...options,
+    }),
   );
   const last = events.at(-1)!;
   const message: AssistantMessage =
@@ -96,6 +106,44 @@ test('tool calls parse their streamed arguments and stop with toolUse', async ()
     types.filter((t) => t.endsWith('_start') || t.endsWith('_end')),
     ['text_start', 'text_end', 'toolcall_start', 'toolcall_end', 'toolcall_start', 'toolcall_end'],
   );
+});
+
+test('Fast uses the matching effort route and prices usage at the fast rate', async () => {
+  const claude = FALLBACK_MODELS.find((item) => item.id === model.id) as DevinServiceTiers | undefined;
+  assert.ok(claude?.serviceTiers);
+  const selectedModel = { ...model, ...claude };
+  const cloud = fakeCloud(() =>
+    ok(dataFrame(msg.text('ok')), dataFrame(msg.usage({ input_tokens: 100, output_tokens: 100 }))),
+  );
+  const { message } = await run(
+    cloud,
+    { reasoning: 'high', onPayload: (payload) => ({ ...(payload as object), service_tier: 'fast' }) },
+    selectedModel,
+  );
+  assert.equal(message.model, 'claude-opus-5-5');
+  assert.equal(message.responseModel, 'claude-opus-5-5-high-fast');
+  assert.equal(message.providerThinkingLevel, 'high');
+  assert.equal(message.usage.cost.output, (100 * 40) / 1_000_000);
+  const standard = await run(cloud, { reasoning: 'high' }, selectedModel);
+  assert.equal(standard.message.responseModel, 'claude-opus-5-5-high');
+  assert.equal(standard.message.usage.cost.output, (100 * 20) / 1_000_000);
+});
+
+test('Fast at an unavailable effort fails before making a provider request', async () => {
+  const entries = ['claude-opus-5-5-medium', 'claude-opus-5-5-high', 'claude-opus-5-5-medium-fast'];
+  const claude = buildLiveModels({
+    byUid: new Map(entries.map((modelUid) => [modelUid, { modelUid, label: modelUid, disabled: false }])),
+    fetchedAt: Date.now(),
+  }).find((item) => item.id === model.id) as DevinServiceTiers | undefined;
+  assert.ok(claude?.serviceTiers);
+  const cloud = fakeCloud(() => ok());
+  const { message } = await run(
+    cloud,
+    { reasoning: 'high', onPayload: (payload) => ({ ...(payload as object), service_tier: 'fast' }) },
+    { ...model, ...claude },
+  );
+  assert.match(message.errorMessage ?? '', /Fast is unavailable at high thinking/);
+  assert.equal(cloud.calls.GetChatMessage ?? 0, 0);
 });
 
 test('a truncated answer stops with length', async () => {
