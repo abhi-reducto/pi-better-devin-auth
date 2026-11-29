@@ -1,28 +1,30 @@
 /**
- * Browser sign-in to Windsurf through Pi's `OAuthLoginCallbacks`.
+ * Browser sign-in to Devin through Pi's `OAuthLoginCallbacks`.
  *
- * Since Cognition rebranded Windsurf, the old OAuth redirect flow is no
- * longer reliable from a browser: Devin rejects the old `redirect_uri`,
- * `/show-auth-token` tries to launch Devin Desktop, and the manual
- * Vim/Neovim page now redirects to the Devin download page.
+ * Sign-in order:
  *
- * The most reliable path is to reuse an already-authenticated Devin CLI.
- * If the Devin CLI has run `devin auth login`, its credentials file
- * contains the long-lived `devin-session-token` API key that Pi needs.
- * We extract it directly and skip the browser flow entirely.
+ *   1. Reuse an already-authenticated Devin CLI. If the Devin CLI has run
+ *      `devin auth login`, its credentials file contains the long-lived
+ *      `devin-session-token` API key that Pi needs. We extract it directly
+ *      and skip the browser flow entirely.
  *
- *   1. Read ~/.local/share/devin/credentials.toml (Devin CLI default).
- *   2. Use the `windsurf_api_key` field as the long-lived API key.
- *   3. If no CLI credentials exist, fall back to the manual browser page
- *      and paste the token.
- *   4. `registerUser` exchanges the pasted Firebase ID token for the
- *      API key only in the fallback path.
+ *   2. When no CLI credentials are detected, run the Devin CLI's own PKCE
+ *      flow standalone — no CLI install required. We print the same
+ *      `app.devin.ai/auth/cli/continue` sign-in link the CLI prints, the
+ *      user signs in and copies a short authorization code, and we exchange
+ *      it at `api.devin.ai/auth/cli/token` for the API key. This is the
+ *      current, Cognition-supported login method.
+ *
+ *   3. Legacy fallback: the old Windsurf manual-token page, which returns a
+ *      Firebase ID token that `registerUser` exchanges for the API key.
+ *      Cognition keeps redirecting this page, so it is only a fallback.
  */
 
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { OAuthCredentials, OAuthLoginCallbacks } from '@earendil-works/pi-ai';
+import { buildSignInUrl, exchangeDevinCode, generatePkce } from './pkce.js';
 import { registerUser } from './register-user.js';
 import { DEFAULT_REGION, type WindsurfRegion } from './types.js';
 
@@ -85,27 +87,75 @@ function parseDevinCliCredentials(): { apiKey: string; apiServerUrl?: string } |
   };
 }
 
-function signInUrl(region: WindsurfRegion): string {
-  // Last known manual-token page. Cognition keeps redirecting this, so the
-  // primary path is to reuse the Devin CLI credentials above.
+/**
+ * Legacy manual-token sign-in page. Cognition keeps redirecting this, so it
+ * is only used as a last-resort fallback when the PKCE flow cannot run.
+ */
+function legacySignInUrl(region: WindsurfRegion): string {
   return `${region.website}/enterprise/account/login?redirect_uri=vim-show-auth-token`;
 }
 
-export async function loginDevin(
-  callbacks: OAuthLoginCallbacks,
-  region: WindsurfRegion = DEFAULT_REGION,
-): Promise<OAuthCredentials> {
-  const cliCredentials = parseDevinCliCredentials();
-  if (cliCredentials) {
-    callbacks.onProgress?.('Reusing existing Devin CLI credentials.');
-    return credentialsFor(cliCredentials.apiKey);
-  }
+/**
+ * Standalone login using the Devin CLI's PKCE flow. No CLI install needed:
+ * we generate the verifier/challenge ourselves, print the sign-in link, and
+ * exchange the returned code for the API key.
+ */
+async function loginWithPkce(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
+  const { verifier, challenge, state } = await generatePkce();
+  const url = buildSignInUrl(challenge, state);
 
-  callbacks.onAuth({ url: signInUrl(region) });
+  callbacks.onProgress?.('No Devin CLI credentials found; signing in with the Devin PKCE flow.');
+  callbacks.onAuth({
+    url,
+    instructions: 'Sign in, then copy the authorization code the page shows and paste it below.',
+  });
+
+  const pasted = await callbacks.onPrompt({ message: 'Paste the authorization code:' });
+  const code = pasted?.trim();
+  if (!code) throw new Error('No authorization code pasted; cannot complete sign-in.');
+
+  const { apiKey } = await exchangeDevinCode(code, verifier, callbacks.signal);
+  return credentialsFor(apiKey);
+}
+
+/**
+ * Legacy fallback: paste a Firebase ID token from the old Windsurf manual
+ * page and exchange it via `registerUser`.
+ */
+async function loginWithLegacyManualToken(
+  callbacks: OAuthLoginCallbacks,
+  region: WindsurfRegion,
+): Promise<OAuthCredentials> {
+  callbacks.onAuth({ url: legacySignInUrl(region) });
   const pasted = await callbacks.onPrompt({ message: 'Paste the token from the sign-in page:' });
   const firebaseIdToken = pasted?.trim();
   if (!firebaseIdToken) throw new Error('No token pasted; cannot complete sign-in.');
 
   const { apiKey } = await registerUser(firebaseIdToken, region, callbacks.signal);
   return credentialsFor(apiKey);
+}
+
+export async function loginDevin(
+  callbacks: OAuthLoginCallbacks,
+  region: WindsurfRegion = DEFAULT_REGION,
+): Promise<OAuthCredentials> {
+  // 1. Fastest path: reuse existing Devin CLI credentials if present.
+  const cliCredentials = parseDevinCliCredentials();
+  if (cliCredentials) {
+    callbacks.onProgress?.('Reusing existing Devin CLI credentials.');
+    return credentialsFor(cliCredentials.apiKey);
+  }
+
+  // 2. No CLI detected: use the current standalone PKCE flow.
+  try {
+    return await loginWithPkce(callbacks);
+  } catch (error) {
+    // 3. If the PKCE flow is unavailable (e.g. the host rejects it), fall
+    //    back to the legacy Windsurf manual-token flow.
+    callbacks.onProgress?.(
+      `Devin PKCE sign-in failed (${error instanceof Error ? error.message : String(error)}); ` +
+        'falling back to the legacy manual-token flow.',
+    );
+    return loginWithLegacyManualToken(callbacks, region);
+  }
 }
