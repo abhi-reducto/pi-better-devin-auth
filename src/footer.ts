@@ -125,6 +125,7 @@ export function installDevinFooter(
 
         const extStatuses = footerData.getExtensionStatuses();
         const optchatCompact = sanitizeStatus(extStatuses.get('optchat-compact') ?? '');
+        const runningCommands = sanitizeStatus(extStatuses.get('running-commands') ?? '');
 
         // Model/thinking segment
         const thinkingLevel = ctx.model?.reasoning ? pi.getThinkingLevel() : undefined;
@@ -137,7 +138,7 @@ export function installDevinFooter(
         };
         let modelRight = formatModelRight(rightMeta, statusTheme);
 
-        // Line 1: cwd + git branch + session name | (when optchat-compact present) model/thinking on right
+        // Line 1: cwd + git branch + session name + running commands | (when optchat-compact present) model/thinking on right
         const branch = footerData.getGitBranch();
         const sessionName = ctx.sessionManager.getSessionName();
         const headerParts = [statusTheme.fg('muted', formatCwd(ctx.cwd))];
@@ -145,6 +146,10 @@ export function installDevinFooter(
         if (sessionName) {
           headerParts.push(statusTheme.fg('dim', '•'));
           headerParts.push(statusTheme.fg('accent', sessionName));
+        }
+        if (runningCommands) {
+          headerParts.push(statusTheme.fg('dim', '•'));
+          headerParts.push(runningCommands);
         }
         const pwdLeft = headerParts.join(' ');
         if (optchatCompact && showProvider && visibleWidth(pwdLeft) + minPadding + visibleWidth(modelRight) > width) {
@@ -174,7 +179,12 @@ export function installDevinFooter(
         // Preserve other extensions' setStatus() entries (suppress pi-optchat's verbose 'optchat' when compact is active)
         if (extStatuses.size > 0) {
           const joined = Array.from(extStatuses.entries())
-            .filter(([k]) => k !== 'optchat-compact' && !(optchatCompact && (k === 'optchat' || k === 'optchat.role')))
+            .filter(
+              ([k]) =>
+                k !== 'optchat-compact' &&
+                k !== 'running-commands' &&
+                !(optchatCompact && (k === 'optchat' || k === 'optchat.role')),
+            )
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => sanitizeStatus(text))
             .filter(Boolean)
